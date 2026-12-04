@@ -79,6 +79,8 @@ typedef struct CardinalityEstimateContext
 	bool		cardinality_id_valid;
 	uint64		cardinality_id_hi;
 	uint64		cardinality_id_lo;
+	/* Unclamped estimate, populated for CARDINALITY_ESTIMATE_BASE. */
+	Cardinality base_rows_raw;
 } CardinalityEstimateContext;
 
 typedef Cardinality (*cardinality_estimate_hook_type) (PlannerInfo *root,

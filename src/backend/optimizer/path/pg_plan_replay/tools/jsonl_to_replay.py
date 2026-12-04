@@ -80,25 +80,6 @@ def numeric_value(path, line_number, container, field):
     return value
 
 
-def relid_array(path, line_number, record, field):
-    values = record.get(field)
-    if (
-        not isinstance(values, list)
-        or any(
-            isinstance(value, bool)
-            or not isinstance(value, int)
-            or value <= 0
-            for value in values
-        )
-        or values != sorted(set(values))
-    ):
-        raise ConversionError(
-            f"{path}:{line_number}: {field} must be a sorted array of "
-            "unique positive integers"
-        )
-    return tuple(values)
-
-
 def is_compact_capture(path):
     try:
         with path.open(encoding="utf-8") as source:
@@ -108,12 +89,12 @@ def is_compact_capture(path):
         return False
 
 
-def validate_compact_capture(path, kind):
-    """Validate every complete planning frame without loading candidate trees."""
+def read_compact_capture(path, kind):
+    """Yield records and frame boundaries while validating the capture."""
     header = None
     count = 0
     frames = 0
-    version = 9 if kind == "path" else 4
+    version = 9 if kind == "path" else 12
     with path.open(encoding="utf-8") as source:
         for number, line in enumerate(source, 1):
             try:
@@ -124,10 +105,12 @@ def validate_compact_capture(path, kind):
                 raise ConversionError(f"{path}:{number}: expected an object")
             if header is None:
                 if row.get("record") != "header" or row.get("format_version") != version:
-                    raise ConversionError(f"capture v{version} required; recapture legacy files")
+                    raise ConversionError(f"{kind} capture v{version} required; recapture the query")
                 if kind == "path" and (row.get("path_id_version") != 3 or
                         type(row.get("parallel_leader_participation")) is not bool):
                     raise ConversionError("invalid Path identity or parallel header")
+                if kind == "cardinality" and type(row.get("replay_enabled")) is not bool:
+                    raise ConversionError("invalid cardinality capture replay header")
                 header, count = row, 0
             elif row.get("record") == "end":
                 if type(row.get("records")) is not int or row["records"] != count:
@@ -144,6 +127,59 @@ def validate_compact_capture(path, kind):
                     raise ConversionError("capture ID must be 32 lowercase hex digits")
                 flags = ("partial", "cost_replay_applied", "path_prune_applied") if kind == "path" else ("cardinality_replay_applied",)
                 allowed = {"path_id", "parallel_workers", *flags} if kind == "path" else {"cardinality_id", *flags}
+                if kind == "cardinality":
+                    values = ("native_rows", "effective_rows", "estimated_rows")
+                    allowed.update(("kind", "restrict_clauses", "count_clauses", *values))
+                    estimate_kind = row.get("kind")
+                    if estimate_kind not in ("base", "parameterized_base", "join", "parameterized_join", "index_match"):
+                        raise ConversionError(f"{path}:{number}: invalid cardinality kind")
+                    for field in values:
+                        if field not in row or row[field] is not None:
+                            numeric_value(path, number, row, field)
+                    if row.get("cardinality_replay_applied") and not header["replay_enabled"]:
+                        raise ConversionError(f"{path}:{number}: unexpected cardinality replay hit")
+                    clauses = row.get("restrict_clauses")
+                    if not isinstance(clauses, list) or any(not isinstance(clause, str) for clause in clauses):
+                        raise ConversionError(f"{path}:{number}: invalid restrict_clauses")
+                    alias_fields = ("aliases",)
+                    if estimate_kind in ("join", "parameterized_join"):
+                        alias_fields = ("outer_aliases", "inner_aliases")
+                        allowed.update(("join_type", "outer_cardinality_id", "inner_cardinality_id"))
+                        for field in ("outer_cardinality_id", "inner_cardinality_id"):
+                            value = row.get(field)
+                            if not isinstance(value, str) or not PATH_ID_PATTERN.fullmatch(value):
+                                raise ConversionError(f"{path}:{number}: invalid {field}")
+                        join_type = row.get("join_type")
+                        if not isinstance(join_type, str) or not join_type:
+                            raise ConversionError(f"{path}:{number}: invalid join_type")
+                    allowed.update(alias_fields)
+                    for field in alias_fields:
+                        aliases = row.get(field)
+                        if not isinstance(aliases, list) or any(not isinstance(alias, str) for alias in aliases):
+                            raise ConversionError(f"{path}:{number}: invalid {field}")
+                    count_clauses = row.get("count_clauses")
+                    if "count_clauses" not in row or (
+                        count_clauses is not None and (
+                            not isinstance(count_clauses, list) or
+                            len(count_clauses) != len(clauses) or
+                            any(not isinstance(clause, str) or not clause for clause in count_clauses)
+                        )
+                    ):
+                        raise ConversionError(f"{path}:{number}: invalid count_clauses")
+                    if estimate_kind == "base":
+                        allowed.update(("base_tuples", "base_rows_raw", "count_relation"))
+                        for field in ("base_tuples", "base_rows_raw"):
+                            numeric_value(path, number, row, field)
+                        relation = row.get("count_relation")
+                        if "count_relation" not in row or (
+                            relation is not None and (
+                                not isinstance(relation, dict) or
+                                not all(isinstance(relation.get(key), str) and relation[key]
+                                        for key in ("schema", "table")) or
+                                type(relation.get("inherit")) is not bool
+                            )
+                        ):
+                            raise ConversionError(f"{path}:{number}: invalid count_relation")
                 if set(row) - allowed:
                     raise ConversionError("unexpected compact capture fields")
                 if kind == "path" and (type(row.get("parallel_workers")) is not int or row["parallel_workers"] < 0):
@@ -151,8 +187,14 @@ def validate_compact_capture(path, kind):
                 if any(type(row.get(flag, False)) is not bool for flag in flags):
                     raise ConversionError("invalid capture flag")
                 count += 1
+            yield row
     if header is not None or not frames:
         raise ConversionError("incomplete capture (missing footer)")
+
+
+def validate_compact_capture(path, kind):
+    for _ in read_compact_capture(path, kind):
+        pass
 
 
 def convert_costs(path):
@@ -187,66 +229,7 @@ def convert_costs(path):
 
 
 def convert_rows(path):
-    if is_compact_capture(path):
-        validate_compact_capture(path, "cardinality")
-        return [CARDINALITIES_HEADER]
-    identities = {}
-    kinds = {"base", "parameterized_base", "join", "parameterized_join"}
-
-    # sequence 只用于验证 capture 文件完整、有序；稀疏 .rows 不保存或匹配它。
-    for expected, (line_number, record) in enumerate(load_jsonl(path)):
-        validate_sequence(path, line_number, record, expected)
-        if record.get("format_version") != 3:
-            raise ConversionError(
-                f"{path}:{line_number}: format_version must be 3"
-            )
-        kind = record.get("kind")
-        if kind not in kinds:
-            raise ConversionError(
-                f"{path}:{line_number}: invalid cardinality kind"
-            )
-        cardinality_id = record.get("cardinality_id")
-        if (
-            not isinstance(cardinality_id, str)
-            or not PATH_ID_PATTERN.fullmatch(cardinality_id)
-        ):
-            raise ConversionError(
-                f"{path}:{line_number}: cardinality_id must be 32 lowercase hex digits"
-            )
-        fingerprint = record.get("logical_qual_fingerprint")
-        if (
-            not isinstance(fingerprint, str)
-            or not PATH_ID_PATTERN.fullmatch(fingerprint)
-        ):
-            raise ConversionError(
-                f"{path}:{line_number}: logical_qual_fingerprint must be "
-                "32 lowercase hex digits"
-            )
-        relids = relid_array(path, line_number, record, "relids")
-        required_outer = relid_array(
-            path, line_number, record, "required_outer"
-        )
-        replay_applied = record.get("cardinality_replay_applied")
-        if not isinstance(replay_applied, bool):
-            raise ConversionError(
-                f"{path}:{line_number}: cardinality_replay_applied must be a boolean"
-            )
-        numeric_value(path, line_number, record, "native_rows")
-        numeric_value(path, line_number, record, "effective_rows")
-        identity = (
-            kind,
-            relids,
-            fingerprint,
-            required_outer,
-        )
-        # 同一 ID 可以重复出现，但每次必须指向一致的逻辑状态。
-        previous = identities.setdefault(cardinality_id, identity)
-        if previous != identity:
-            raise ConversionError(
-                f"{path}:{line_number}: cardinality_id is associated with "
-                "inconsistent logical state"
-            )
-    # 工具只初始化安全的空稀疏文件；真实基数由 EXPLAIN ANALYZE 结果另行追加。
+    validate_compact_capture(path, "cardinality")
     return [CARDINALITIES_HEADER]
 
 
@@ -280,7 +263,7 @@ def parse_args():
     )
     parser.add_argument("paths_jsonl", type=Path, help="Path capture JSONL")
     parser.add_argument(
-        "cardinality_jsonl", type=Path, nargs="?", help="Optional legacy cardinality capture JSONL"
+        "cardinality_jsonl", type=Path, nargs="?", help="Optional cardinality capture JSONL"
     )
     parser.add_argument(
         "--costs-output", type=Path, help="Output .costs file"

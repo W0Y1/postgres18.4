@@ -5412,6 +5412,7 @@ set_baserel_size_estimates(PlannerInfo *root, RelOptInfo *rel)
 		context.rel = rel;
 		context.restrictlist = rel->baserestrictinfo;
 		context.native_rows = rel->rows;
+		context.base_rows_raw = nrows;
 		rel->rows = cardinality_estimate_hook(root, &context);
 		rel->rows = clamp_replayed_row_est(rel->rows, context.preserve_fractional_rows);
 		rel->plan_replay_cardinality_sequence_valid = context.sequence_valid;

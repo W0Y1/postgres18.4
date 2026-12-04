@@ -2,17 +2,15 @@
 
 ## RCA 精简捕获
 
-RCA 使用 Path capture v9；不再生成或读取 `cardinality.jsonl`。`observation.c`、
-`plan_replay.observe`、两个 EXPLAIN 回调及 watch GUC 已移除。
+RCA 的计划探索和关键决策定位使用 Path capture v9。基数捕获独立开启，用于后续
+基数根因调查。前两阶段使用 `cardinality_mode = off` 或 `replay` 时，均无基数捕获文件。
 
 - `paths.jsonl` 只记录候选 `path_id`、`parallel_workers` 和必要的
   `partial` / 代价注入 / 剪枝命中标志。leader 配置在每段文件头保存一次。
 - 基数 ID 与实际行数来自 EXPLAIN；注入是否全部命中由同次规划的
   `cardinality_replay_entries` / `cardinality_replay_unmatched` 确认。
-- 不输出子路径、父子 ID、依赖图、条件文本、关系名称或重复的 rows/cost。
-  Agent 从 EXPLAIN 的 `Plans` 树确定可见节点的恢复顺序与祖先关系。
-- Agent 流式读取文件，仅保留最终计划和本轮指定 ID 的信息；原始捕获文件
-  不进入 LLM 输入。节点行数除数由 Agent 按同次规划的并行信息计算。
+- Path 捕获省略子路径、父子 ID、依赖图、条件文本、关系名称和 rows/cost。
+  可见节点的顺序与祖先关系以 EXPLAIN 的 `Plans` 树为准。
 
 Path 通道无干预时使用 `capture`；代价注入时使用 `capture_replay`，剪枝时使用
 `capture_prune`。基数通道无干预时使用 `off`，注入时使用 `replay`。当前 `.rows` format=2、`.costs` format=4、
@@ -50,7 +48,7 @@ SET LOCAL plan_replay.penalize_unmatched_paths = on;
 无捕获的行数口径不依赖 Gather 或实际 `Workers` 数组。最终 Path 转为 Plan 时，
 直接保存该 Path 自身的 `parallel_workers` 和规划时的 leader 参与配置。EXPLAIN
 在可用节点输出 `Plan Replay Parallel Workers`、`Plan Replay Leader Participation`
-及 `Plan Replay Row Scope Source=selected_path`。Agent 根据这些字段计算 D；
+及 `Plan Replay Row Scope Source=selected_path`，可据此计算行数除数 D（见下文）。
 仅这些最终计划诊断字段常驻 Plan，不重新捕获候选或改变 precheck。Path workers
 可能与 Gather 的 Workers Planned 不同；例如 Gather=2、内侧 Path=1 时 D=1.7。
 
@@ -83,9 +81,8 @@ SELECT plan_replay_last_timing();
 ```
 
 离线采集和回放不需要推理服务。在线 Path 代价预测通过独立 Python 服务完成。
-`plan_replay.mode` 保留为同时控制两个离线通道的兼容入口；需要独立实验、迭代采集
-或在线预测时使用 `plan_replay.path_mode` 和
-`plan_replay.cardinality_mode`：
+`plan_replay.mode` 保留为旧的 Path 采集与联合回放入口。独立实验、迭代采集和在线预测
+使用 `plan_replay.path_mode` 和 `plan_replay.cardinality_mode`：
 
 - Path 协议：采集候选 ID、并行口径和命中记录，以 128 位稳定 Path ID 稀疏回放
   `startup_cost` 和 `total_cost`，或直接剪掉指定候选；候选出现顺序只用于诊断。
@@ -94,11 +91,10 @@ SELECT plan_replay_last_timing();
 
 Path 通道支持 `inherit`、`off`、`capture`、`replay`、`capture_replay`、
 `predict`、`capture_predict`、`prune` 和 `capture_prune`。
-基数通道只支持 `inherit`、`off` 和 `replay`；已移除该通道的
-`capture`、`capture_replay` 以及 `cardinality_capture_file` 设置。
-默认 `inherit` 继承 `plan_replay.mode` 的回放状态。
-只要 Path 通道启用，或进行基数回放，就计算基数 ID 并传递给 EXPLAIN；
-基数通道设为 `off` 不会阻止 Path 采集时生成基数 ID。
+基数通道支持 `inherit`、`off`、`capture`、`replay` 和 `capture_replay`。
+默认 `inherit` 继承 `plan_replay.mode` 的回放状态。基数捕获由显式的 `capture`
+或 `capture_replay` 打开，输出由 `plan_replay.cardinality_capture_file` 指定。
+Path 通道启用、基数捕获或回放期间，可在 EXPLAIN 中查看基数 ID。
 Path 的 `capture_replay` 同时读取 replay 文件并追加 JSONL；两个文件必须使用不同绝对路径。
 
 典型迭代配置如下：
@@ -335,9 +331,8 @@ SET plan_replay.mode = 'off';
 ```
 
 捕获采用追加方式，每次规划写入一段完整的 `header → 记录 → end`。
-每次实验应使用新的文件路径；Agent 为每次规划和执行分别创建新目录。
-执行期间的嵌套 SQL 规划追加后续段，Agent 使用第一段对应外层 EXPLAIN 的证据，
-避免内层规划覆盖外层记录。缺少结束标记或记录数量不符会被拒绝。
+每次实验应使用新的文件路径。执行期间的嵌套 SQL 规划会追加后续段，
+第一段对应外层 EXPLAIN 的规划。缺少结束标记或记录数量不符会被拒绝。
 
 Path v9 的文件头及普通候选记录示例：
 
@@ -352,7 +347,7 @@ Path v9 的文件头及普通候选记录示例：
 `record:"end"`、实际写入的 `records` 数和该次规划的 `stats`。
 `stats.paths` 是所有候选处理次数，可以大于去重后的记录数。
 
-基数通道没有输出文件。Path 段尾 `stats` 保留同次规划的基数回放统计：
+Path 段尾 `stats` 保留同次规划的基数回放统计：
 `entries` 为加载的唯一 ID 数，`unmatched` 为未命中的唯一 ID 数，`applied` 为命中的估计调用次数。
 确认全部注入生效需要 `entries` 等于输入条目数且 `unmatched=0`；不能用调用次数代替命中 ID 数。
 部分命中时统计只提供数量，不返回具体未命中的 ID。
@@ -363,11 +358,11 @@ EXPLAIN 继续输出最终计划的 `Plan Replay Path ID` 和 `Plan Replay Cardi
 
 `parallel_workers` 是规划时 Path 的 worker 数。行数除数 D 为：workers=0 时 1；
 否则 leader 不参与时为 workers，参与时为 workers + max(0, 1−0.3×workers)。
-Agent 使用 Actual Rows × D，不乘 loops；不能把 D 当作实际进程数或精确总行数。
+D 是规划器把关系行数分摊到每个参与进程时使用的系数，不等于实际参与执行的进程数。
 
 Path ID v3 沿用明确的 PathKey/EC 语义序列化：表达式、成员类型、运算族、collation、方向、NULL 顺序；不序列化整个 EC 的派生条件与估价缓存。保留参数化条件、索引、连接条件及子 Path 身份。ID 描述符在语句上下文中分配，GEQO 释放临时 tour 上下文后仍有效。
 
-`.costs` format 4、`.prunes` format 3 与 ID v3 配套，旧版本明确拒绝，必须重新采集；基数协议不变。`plan_replay_last_timing()` 同时公布 ID、Path capture、cost、prune 和 rows 版本（`rows_format=2`），供 Agent 能力检查。历史文件不自动升级或覆盖。
+`.costs` format 4、`.prunes` format 3 与 ID v3 配套，旧版本明确拒绝，必须重新采集；基数协议不变。`plan_replay_last_timing()` 同时公布 ID、Path capture、cost、prune 和 rows 版本（`rows_format=2`），可用于检查能力版本。历史文件不自动升级或覆盖。
 
 ID 使用 SHA-256 的前 128 位。描述符明确排除 cost、rows、selectivity、真实执行
 时间、sequence、列表位置和内存地址。Join 的 outer/inner 子 Path 顺序保留，
@@ -404,10 +399,10 @@ SET plan_replay.mode = 'off';
 `.costs`。`Plan Replay Sequence` 仅为诊断序号，不再对应去重后的 JSONL 行号，
 也不能用于跨轮代价匹配。按照当前实验约定，真实时间与 PostgreSQL cost 不做额外单位换算。
 
-`Plan Replay Cardinality ID` 是稀疏 `.rows` 的键；把该节点的 `Actual Rows` 与
-ID 追加到 `.rows`；并行节点按上述 D 换算。`Plan Replay Cardinality Sequence`
-仅为同轮诊断序号，不参与跨轮匹配。`Actual Rows` 是每次 loop 的平均输出行数，这与规划器的节点行数
-语义一致，因此注入基数时不要乘以 `Actual Loops`。
+`Plan Replay Cardinality ID` 是稀疏 `.rows` 的键，值按规划器的行数口径解释：
+非参数化估计替换关系行数（`rel->rows`），参数化估计替换每次调用的行数（`ppi_rows`）。
+注入值总是关系级行数，不预先除以 D；并行 partial Path 仍由核心估价函数按 D 分摊到
+每个参与进程。`Plan Replay Cardinality Sequence` 仅为同轮诊断序号，不参与跨轮匹配。
 
 当前基数 hook 覆盖普通基表、参数化基表、普通连接和参数化连接。Aggregate、Limit
 等 upper relation 不在该 hook 范围内，不能为这类节点凭空改写 `.rows`。
@@ -422,8 +417,8 @@ python3 tools/jsonl_to_replay.py test/query.paths.jsonl
 
 默认生成 `test/query.costs` 和 `test/query.rows`。需要自定义位置时使用
 `--costs-output` 和 `--rows-output`。调用方从 EXPLAIN 取最终节点的 ID 与真实值，
-并按并行口径换算 rows，再追加所需条目。工具仍可接受第二个历史基数 JSONL 参数，
-仅用于读取已有旧产物；当前插件不再生成该文件。
+并按并行口径换算 rows，再追加所需条目。工具可接受第二个基数 JSONL 参数以校验捕获文件。
+生成的稀疏 `.rows` 仍由实际执行结果填充。
 
 ## 统一回放
 
@@ -496,10 +491,76 @@ SELECT plan_replay_last_timing();
 
 ## 基数文件
 
-基数 capture v4 每条数据记录对应一次基数估计调用，仅包含 `cardinality_id`
-和可选的 `cardinality_replay_applied:true`。文件头和结束记录说明见“统一采集”。
-基表、参数化基表、普通连接、参数化连接均继续经过原有基数 hook，完整逻辑状态
-仍参与稳定身份计算，但条件、原生估计值、关系别名和内部 dump 不再写入文件。
+### 捕获无注入估计
+
+```sql
+LOAD 'pg_plan_replay';
+BEGIN READ ONLY;
+SET LOCAL geqo = off;
+SET LOCAL plan_replay.path_mode = 'off';
+SET LOCAL plan_replay.cardinality_mode = 'capture';
+SET LOCAL plan_replay.cardinality_capture_file = '/absolute/path/cardinality.jsonl';
+EXPLAIN (FORMAT JSON) SELECT * FROM pg_catalog.pg_class;
+COMMIT;
+```
+
+`capture_replay` 在同时设置独立的 `plan_replay.cardinality_replay_file` 时边回放边记录。
+使用新的绝对输出路径。每次规划追加一个捕获段，文件头含 `format_version:12` 和
+`replay_enabled`，文件尾含本段的 `records`。
+
+每行对应一次估计调用，包含 `cardinality_id`、`kind` 及行数。
+工具在同一段内按基数 ID 查找记录。同 ID 的内容一致时共用一条记录，内容有冲突时报告歧义。
+
+| 字段 | 口径 |
+|---|---|
+| `native_rows` | 当前调用在基数回放之前的估计。注入轮里可能受到下层注入的影响。 |
+| `effective_rows` | 当前调用经基数回放后返回的行数，处于调用方最后一次钳制之前。 |
+| `estimated_rows` | 应用取整和参数化上限后的估计。普通估计为关系级、并行分摊前的行数，参数化估计为每次调用行数。索引候选的两个 hook 原始值可查，此字段为 `null`。 |
+| `cardinality_replay_applied` | 命中基数回放时为 `true`。 |
+| `outer_cardinality_id`、`inner_cardinality_id` | 普通连接和参数化连接实际使用的左右输入基数 ID。参数化连接沿具体输入 Path 取 ID。 |
+| `outer_aliases`、`inner_aliases` | 本次连接估计的左右输入包含的关系别名，按范围表索引排列。 |
+| `aliases` | `base`、`parameterized_base`、`index_match` 当前扫描对象的关系别名。未显式起别名的表使用表名。 |
+| `join_type` | 本次连接估计的 `SpecialJoinInfo.jointype`，例如 `inner` 或 `left`。 |
+| `restrict_clauses` | 本次估计入口收到的 `restrictlist`，使用表别名和列名显示常见表达式，其余条件保留 PostgreSQL 节点文本。无条件时为 `[]`。 |
+| `count_relation` | 普通基表的 schema、表名和继承标记。无法用于计数 SQL 的基表记为 `null`。 |
+| `base_tuples`、`base_rows_raw` | v10 的普通基表总行数估计和过滤后未取整的估计。顺序扫描和普通索引扫描共享关系级口径。 |
+| `count_clauses` | 各种估计的本层条件 SQL 片段，与 `restrict_clauses` 顺序对应。无条件时为 `[]`，有条件无法还原时为 `null`。参数化条件可引用外侧关系。 |
+
+连接行的输入可能与最终 EXPLAIN 的子节点不同。同一个输入 ID 可能对应多条估计行。
+
+### 从捕获文件生成计数 SQL
+
+用 v12 JSONL 和完整的基数 ID 生成 SQL，可在原数据库的同口径数据快照上运行。
+
+```bash
+python3 src/backend/optimizer/path/pg_plan_replay/tools/cardinality_to_count.py \
+    /absolute/path/cardinality.jsonl <cardinality_id>
+```
+
+如文件包含多个捕获段，传入从 0 开始的 `--frame`。工具输出 SQL，调用方负责执行和超时控制。输入使用
+数据库扩展生成的可信捕获文件。第一版支持普通基表和由这些表组成的普通内连接链，
+以及可还原的简单列比较、常量过滤（含常量列表 `IN`）、`LIKE`、空值测试和布尔组合。
+对普通内连接，`FROM` 用逗号列出基表，`WHERE` 合并各层条件。这样保留重复行，
+并让优化器为计数查询选择连接顺序。
+遇到不可还原的条件、缺失输入、参数化估计或外连接时，工具返回 `unsupported`。
+外连接和参数化估计的条件片段需配合对应的连接结构或外侧驱动来解释。
+早期格式的文件需要重新捕获。
+
+### 匹配一个基数目标的实测
+
+用同一数据背景下的无基数回放捕获和实测索引查询一个目标。
+
+```bash
+python3 src/backend/optimizer/path/pg_plan_replay/tools/match_actual_rows.py \
+    /absolute/path/cardinality.jsonl /absolute/path/actual_rows.json <cardinality_id>
+```
+
+输出 JSON。普通连接和参数化连接返回目标和 ID 指向的两个直接输入，扫描返回自身。
+每项按 ID 查索引，用 `actual_rows × observation_multiplier` 换算。缺失时附上
+该项的计数 SQL 或生成失败的原因。换算后有多个实际值时逐个返回，留待核对。
+`--frame` 的用法与计数生成器一致。
+
+### 基数身份与回放
 
 `cardinality_id` 是 `SHA256(canonical logical state)[0:128]`。状态包括查询层级、
 RTI/RTE/OID、完整累计条件、EC 规范等价条件、外连接或 Semi/Anti 的左右语义、
@@ -603,7 +664,7 @@ EXPLAIN 用 `Plan Replay Cardinality Scope=index_candidates` 标记。
 `indexselectivity`，供后续 bitmap heap 页数/回表成本估算使用；不会把这个值
 写入基表或参数化关系输出行数。当前不重写 AM 内部的索引访问成本公式。
 近似 AM（如 GIN）及 lossy IndexClause 仍提供身份，但不提供可注入的精确行数
-范围元数据，Agent 必须将其排除出自动观测基数注入。
+范围元数据，不能作为观测基数注入的目标。
 位图构建不按 Heap Scan 的并行 worker 除数缩放；其候选数除数为 1。
 
 参数化 Bitmap Heap 绑定实际 outer 时，递归克隆其参数化 `bitmapqual` 子树，

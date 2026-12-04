@@ -279,6 +279,9 @@ append_bound_param_walker(Node *node, ParamWalkerContext *context)
 
 	if (node == NULL)
 		return false;
+	/* Scalar lists contain values rather than expression nodes. */
+	if (IsA(node, IntList) || IsA(node, OidList) || IsA(node, XidList))
+		return false;
 	if (!IsA(node, Param))
 	{
 		if (IsA(node, Query))
@@ -992,7 +995,8 @@ join_boundary_token(PlannerInfo *root, CardinalityEstimateContext *context,
 
 PlanReplayCardinalityId
 plan_replay_compute_cardinality_id(PlannerInfo *root,
-								   CardinalityEstimateContext *context)
+								   CardinalityEstimateContext *context,
+								   PlanReplayCardinalityId join_input_ids[2])
 {
 	CardinalityStateEntry *outer = NULL;
 	CardinalityStateEntry *inner = NULL;
@@ -1065,6 +1069,11 @@ plan_replay_compute_cardinality_id(PlannerInfo *root,
 		inner = context->inner_path != NULL ?
 			state_for_path(root, context->inner_path) :
 			state_for_rel(root, context->inner_rel);
+		if (join_input_ids != NULL)
+		{
+			join_input_ids[0] = outer->id;
+			join_input_ids[1] = inner->id;
+		}
 		relations = merge_ids(outer->relations, outer->nrelations,
 						  inner->relations, inner->nrelations,
 						  NULL, 0, &nrelations);

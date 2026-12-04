@@ -14,9 +14,13 @@ typedef struct PlanReplayCardinalityId
 extern void plan_replay_cardinality_identity_begin(bool replay_mode);
 extern void plan_replay_cardinality_identity_end(void);
 
-/* 返回 SHA-256(规范语义状态) 的前 128 位；结果不包含行数或调用顺序。 */
+/*
+ * 返回 SHA-256(规范语义状态) 的前 128 位；结果不包含行数或调用顺序。
+ * join_input_ids 非空时，按 outer、inner 顺序写出 Join 估算的输入 ID。
+ */
 extern PlanReplayCardinalityId plan_replay_compute_cardinality_id(
-	PlannerInfo *root, CardinalityEstimateContext *context);
+	PlannerInfo *root, CardinalityEstimateContext *context,
+	PlanReplayCardinalityId join_input_ids[2]);
 
 /* 条件指纹供 capture 文件校对，不是稀疏回放键。 */
 extern PlanReplayCardinalityId plan_replay_cardinality_qual_fingerprint(

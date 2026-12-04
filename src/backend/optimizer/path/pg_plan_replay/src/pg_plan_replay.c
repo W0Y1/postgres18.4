@@ -5,10 +5,17 @@
 #include <errno.h>
 #include <math.h>
 
+#include "access/transam.h"
+#include "catalog/pg_class_d.h"
+#include "catalog/pg_collation_d.h"
+#include "catalog/pg_namespace_d.h"
+#include "catalog/pg_operator.h"
+#include "catalog/pg_type_d.h"
 #include "common/cryptohash.h"
 #include "common/sha2.h"
 #include "fmgr.h"
 #include "lib/stringinfo.h"
+#include "miscadmin.h"
 #include "nodes/bitmapset.h"
 #include "nodes/nodeFuncs.h"
 #include "nodes/nodes.h"
@@ -27,6 +34,7 @@
 #include "utils/json.h"
 #include "utils/jsonb.h"
 #include "utils/lsyscache.h"
+#include "utils/syscache.h"
 
 #include "online_prediction.h"
 #include "cardinality_identity.h"
@@ -64,6 +72,7 @@ typedef enum PlanReplayChannelMode
 #define PLAN_REPLAY_PATH_ID_HEX_LENGTH (PLAN_REPLAY_PATH_ID_BYTES * 2)
 #define PLAN_REPLAY_COST_LINE_MAX 256
 #define PLAN_REPLAY_CARDINALITY_LINE_MAX 256
+#define PLAN_REPLAY_CARDINALITY_CAPTURE_VERSION 12
 #define PLAN_REPLAY_PRUNE_LINE_MAX 128
 
 typedef struct PlanReplayPathId
@@ -112,6 +121,7 @@ static bool plan_replay_penalize_unmatched_paths = false;
 static char *plan_replay_path_capture_file = NULL;
 static char *plan_replay_path_replay_file = NULL;
 static char *plan_replay_path_prune_file = NULL;
+static char *plan_replay_cardinality_capture_file = NULL;
 static char *plan_replay_cardinality_replay_file = NULL;
 
 static planner_hook_type previous_planner_hook = NULL;
@@ -122,6 +132,7 @@ static cardinality_estimate_hook_type previous_cardinality_estimate_hook = NULL;
 static FILE *plan_replay_path_capture_stream = NULL;
 static FILE *plan_replay_path_replay_stream = NULL;
 static FILE *plan_replay_path_prune_stream = NULL;
+static FILE *plan_replay_cardinality_capture_stream = NULL;
 static FILE *plan_replay_cardinality_replay_stream = NULL;
 static PlannerInfo *plan_replay_planner_root = NULL;
 static uint64 plan_replay_path_sequence = 0;
@@ -186,7 +197,9 @@ static const struct config_enum_entry plan_replay_channel_mode_options[] = {
 static const struct config_enum_entry plan_replay_cardinality_mode_options[] = {
 	{"inherit", PLAN_REPLAY_CHANNEL_INHERIT, false},
 	{"off", PLAN_REPLAY_CHANNEL_OFF, false},
+	{"capture", PLAN_REPLAY_CHANNEL_CAPTURE, false},
 	{"replay", PLAN_REPLAY_CHANNEL_REPLAY, false},
+	{"capture_replay", PLAN_REPLAY_CHANNEL_CAPTURE_REPLAY, false},
 	{NULL, 0, false}
 };
 
@@ -1460,12 +1473,618 @@ plan_replay_replay_cardinality(PlanReplayCardinalityId id,
 	return entry->rows;
 }
 
+static void
+plan_replay_append_cardinality_number(StringInfo line, Cardinality rows)
+{
+	if (isfinite(rows))
+		appendStringInfo(line, "%.17g", rows);
+	else
+		appendStringInfoString(line, "null");
+}
+
+static const char *
+plan_replay_join_type_name(JoinType jointype)
+{
+	switch (jointype)
+	{
+		case JOIN_INNER: return "inner";
+		case JOIN_LEFT: return "left";
+		case JOIN_FULL: return "full";
+		case JOIN_RIGHT: return "right";
+		case JOIN_SEMI: return "semi";
+		case JOIN_ANTI: return "anti";
+		case JOIN_RIGHT_SEMI: return "right_semi";
+		case JOIN_RIGHT_ANTI: return "right_anti";
+		case JOIN_UNIQUE_OUTER: return "unique_outer";
+		case JOIN_UNIQUE_INNER: return "unique_inner";
+	}
+	return "unknown";
+}
+
+/*
+ * Estimate-time clauses still use planner Vars and may contain nodes that
+ * have no SQL rendering until the final plan is built.
+ */
+static void
+plan_replay_append_expression_text(StringInfo output, PlannerInfo *root,
+								   const Node *expr)
+{
+	char	   *dump;
+
+	check_stack_depth();
+
+	if (IsA(expr, Var))
+	{
+		const Var *var = (const Var *) expr;
+		PlannerInfo *var_root = root;
+
+		for (Index level = 0; level < var->varlevelsup && var_root != NULL; level++)
+			var_root = var_root->parent_root;
+		if (var_root != NULL && !IS_SPECIAL_VARNO(var->varno) && var->varno > 0 &&
+			var->varno < var_root->simple_rel_array_size)
+		{
+			RangeTblEntry *rte = planner_rt_fetch(var->varno, var_root);
+			const char *column = NULL;
+
+			if (rte != NULL && rte->eref != NULL)
+			{
+				if (var->varattno > 0 &&
+					var->varattno <= list_length(rte->eref->colnames))
+					column = strVal(list_nth(rte->eref->colnames, var->varattno - 1));
+				else if (var->varattno < 0 && rte->rtekind == RTE_RELATION)
+					column = get_attname(rte->relid, var->varattno, true);
+				if (var->varattno == 0)
+				{
+					appendStringInfo(output, "%s.*", quote_identifier(rte->eref->aliasname));
+					return;
+				}
+				if (column != NULL && column[0] != '\0')
+				{
+					appendStringInfo(output, "%s.%s",
+									 quote_identifier(rte->eref->aliasname),
+									 quote_identifier(column));
+					return;
+				}
+			}
+		}
+	}
+	else if (IsA(expr, Const))
+	{
+		const Const *constant = (const Const *) expr;
+
+		if (constant->constisnull)
+			appendStringInfoString(output, "NULL");
+		else
+		{
+			Oid			output_function;
+			bool		type_is_varlena;
+			char	   *value;
+			char	   *literal;
+
+			getTypeOutputInfo(constant->consttype, &output_function, &type_is_varlena);
+			value = OidOutputFunctionCall(output_function, constant->constvalue);
+			literal = quote_literal_cstr(value);
+			appendStringInfoString(output, literal);
+			pfree(literal);
+			pfree(value);
+		}
+		return;
+	}
+	else if (IsA(expr, OpExpr) || IsA(expr, ScalarArrayOpExpr))
+	{
+		bool		is_array = IsA(expr, ScalarArrayOpExpr);
+		const List *args = is_array ? ((const ScalarArrayOpExpr *) expr)->args :
+			((const OpExpr *) expr)->args;
+		Oid			opno = is_array ? ((const ScalarArrayOpExpr *) expr)->opno :
+			((const OpExpr *) expr)->opno;
+		char	   *name = get_opname(opno);
+
+		appendStringInfoChar(output, '(');
+		if (list_length(args) == 2)
+		{
+			plan_replay_append_expression_text(output, root, linitial(args));
+			appendStringInfo(output, " %s ", name != NULL ? name : "?");
+			if (is_array)
+				appendStringInfoString(output,
+									   ((const ScalarArrayOpExpr *) expr)->useOr ? "ANY (" : "ALL (");
+			plan_replay_append_expression_text(output, root, lsecond(args));
+			if (is_array)
+				appendStringInfoChar(output, ')');
+		}
+		else
+		{
+			appendStringInfo(output, "%s ", name != NULL ? name : "?");
+			plan_replay_append_expression_text(output, root, linitial(args));
+		}
+		appendStringInfoChar(output, ')');
+		if (name != NULL)
+			pfree(name);
+		return;
+	}
+	else if (IsA(expr, FuncExpr) || IsA(expr, BoolExpr))
+	{
+		const List *args;
+		ListCell   *cell;
+		const char *separator;
+		char	   *name = NULL;
+
+		if (IsA(expr, FuncExpr))
+		{
+			const FuncExpr *function = (const FuncExpr *) expr;
+
+			args = function->args;
+			separator = ", ";
+			name = get_func_name(function->funcid);
+			appendStringInfoString(output, name != NULL ? name : "?");
+		}
+		else
+		{
+			const BoolExpr *boolean = (const BoolExpr *) expr;
+
+			args = boolean->args;
+			separator = boolean->boolop == AND_EXPR ? " AND " : " OR ";
+			if (boolean->boolop == NOT_EXPR)
+				appendStringInfoString(output, "NOT ");
+		}
+
+		appendStringInfoChar(output, '(');
+		foreach(cell, args)
+		{
+			if (cell != list_head(args))
+				appendStringInfoString(output, separator);
+			plan_replay_append_expression_text(output, root, lfirst(cell));
+		}
+		appendStringInfoChar(output, ')');
+		if (name != NULL)
+			pfree(name);
+		return;
+	}
+	else if (IsA(expr, RelabelType))
+	{
+		plan_replay_append_expression_text(output, root,
+										   (Node *) ((const RelabelType *) expr)->arg);
+		return;
+	}
+	else if (IsA(expr, NullTest))
+	{
+		const NullTest *test = (const NullTest *) expr;
+
+		appendStringInfoChar(output, '(');
+		plan_replay_append_expression_text(output, root, (Node *) test->arg);
+		appendStringInfoString(output,
+							   test->nulltesttype == IS_NULL ? " IS NULL)" : " IS NOT NULL)");
+		return;
+	}
+
+	dump = nodeToString(expr);
+	appendStringInfoString(output, dump);
+	pfree(dump);
+}
+
+static void
+plan_replay_append_aliases(StringInfo output, PlannerInfo *root, Relids relids)
+{
+	int			member = -1;
+	bool		first = true;
+
+	appendStringInfoChar(output, '[');
+	while ((member = bms_next_member(relids, member)) >= 0)
+	{
+		RangeTblEntry *rte = planner_rt_fetch(member, root);
+
+		/* Outer join RT indexes can occur alongside the input relations. */
+		if (rte->rtekind == RTE_JOIN || rte->rtekind == RTE_GROUP ||
+			rte->rtekind == RTE_RESULT || rte->eref == NULL)
+			continue;
+		if (!first)
+			appendStringInfoChar(output, ',');
+		escape_json(output, rte->eref->aliasname);
+		first = false;
+	}
+	appendStringInfoChar(output, ']');
+}
+
+static bool
+plan_replay_count_type(Oid type)
+{
+	switch (type)
+	{
+		case BOOLOID:
+		case INT2OID:
+		case INT4OID:
+		case INT8OID:
+		case NUMERICOID:
+		case TEXTOID:
+		case VARCHAROID:
+			return true;
+		default:
+			return false;
+	}
+}
+
+static bool
+plan_replay_append_count_const(StringInfo out, const Const *constant)
+{
+	char	   *type;
+
+	if (OidIsValid(constant->constcollid) &&
+		constant->constcollid != DEFAULT_COLLATION_OID)
+		return false;
+	if (constant->constisnull)
+		appendStringInfoString(out, "NULL");
+	else
+	{
+		Oid			output_function;
+		bool		is_varlena;
+		char	   *value;
+		char	   *literal;
+
+		getTypeOutputInfo(constant->consttype, &output_function, &is_varlena);
+		value = OidOutputFunctionCall(output_function, constant->constvalue);
+		literal = quote_literal_cstr(value);
+		appendStringInfoString(out, literal);
+		pfree(literal);
+		pfree(value);
+	}
+	type = format_type_be_qualified(constant->consttype);
+	appendStringInfo(out, "::%s", type);
+	pfree(type);
+	return true;
+}
+
+/*
+ * Only emit nodes whose SQL round-trips with the same bindings. Keep the
+ * separate debug rendering of all other clauses for source-level diagnosis.
+ */
+static bool
+plan_replay_append_count_expr(StringInfo out, PlannerInfo *root, Relids relids,
+							  Node *expr)
+{
+	check_stack_depth();
+	if (IsA(expr, Var))
+	{
+		Var		   *var = (Var *) expr;
+		RangeTblEntry *rte;
+		const char *column;
+		char	   *catalog_name = NULL;
+
+		if (var->varlevelsup != 0 || var->varattno <= 0 ||
+			IS_SPECIAL_VARNO(var->varno) || !bms_is_member(var->varno, relids) ||
+			!bms_is_empty(var->varnullingrels) || !plan_replay_count_type(var->vartype))
+			return false;
+		rte = planner_rt_fetch(var->varno, root);
+		if (rte->eref == NULL)
+			return false;
+		if (rte->rtekind == RTE_RELATION)
+		{
+			if (get_atttype(rte->relid, var->varattno) != var->vartype)
+				return false;
+			catalog_name = get_attname(rte->relid, var->varattno, false);
+			column = catalog_name;
+		}
+		else if (rte->rtekind == RTE_FUNCTION &&
+				 var->varattno <= list_length(rte->eref->colnames))
+		{
+			/* The reconstructed FROM item must preserve these column names. */
+			column = strVal(list_nth(rte->eref->colnames, var->varattno - 1));
+			if (column[0] == '\0')
+				return false;
+		}
+		else
+			return false;
+		appendStringInfo(out, "%s.%s", quote_identifier(rte->eref->aliasname),
+						 quote_identifier(column));
+		if (catalog_name != NULL)
+			pfree(catalog_name);
+		return true;
+	}
+	if (IsA(expr, Const))
+	{
+		const Const *constant = (const Const *) expr;
+
+		return plan_replay_count_type(constant->consttype) &&
+			plan_replay_append_count_const(out, constant);
+	}
+	if (IsA(expr, RelabelType))
+	{
+		RelabelType *cast = (RelabelType *) expr;
+
+		if (exprType((Node *) cast->arg) != VARCHAROID ||
+			cast->resulttype != TEXTOID || cast->resulttypmod != -1 ||
+			!plan_replay_append_count_expr(out, root, relids, (Node *) cast->arg))
+			return false;
+		appendStringInfoString(out, "::pg_catalog.text");
+		return true;
+	}
+	if (IsA(expr, OpExpr) || IsA(expr, ScalarArrayOpExpr))
+	{
+		bool		is_array = IsA(expr, ScalarArrayOpExpr);
+		List	   *args;
+		Oid			opno;
+		Oid			inputcollid;
+		Node	   *left;
+		Node	   *right;
+		Oid			righttype;
+		HeapTuple	tuple;
+		Form_pg_operator entry;
+		NameData	name;
+		const char *operator = NameStr(name);
+		bool		supported;
+
+		if (is_array)
+		{
+			ScalarArrayOpExpr *op = (ScalarArrayOpExpr *) expr;
+
+			if (!op->useOr)
+				return false;
+			args = op->args;
+			opno = op->opno;
+			inputcollid = op->inputcollid;
+		}
+		else
+		{
+			OpExpr	   *op = (OpExpr *) expr;
+
+			if (op->opresulttype != BOOLOID)
+				return false;
+			args = op->args;
+			opno = op->opno;
+			inputcollid = op->inputcollid;
+		}
+		if (opno >= FirstNormalObjectId || list_length(args) != 2 ||
+			(OidIsValid(inputcollid) && inputcollid != DEFAULT_COLLATION_OID))
+			return false;
+		left = linitial(args);
+		right = lsecond(args);
+		righttype = exprType(right);
+		if (is_array)
+		{
+			Oid			elementtype = get_element_type(righttype);
+
+			/* IN with constant values is folded to equality ANY on an array. */
+			if (!IsA(right, Const) || !plan_replay_count_type(elementtype) ||
+				righttype != get_array_type(elementtype))
+				return false;
+			righttype = elementtype;
+		}
+		tuple = SearchSysCache1(OPEROID, ObjectIdGetDatum(opno));
+		if (!HeapTupleIsValid(tuple))
+			return false;
+		entry = (Form_pg_operator) GETSTRUCT(tuple);
+		name = entry->oprname;
+		supported = entry->oprnamespace == PG_CATALOG_NAMESPACE &&
+			entry->oprleft == exprType(left) && entry->oprright == righttype &&
+			(strcmp(operator, "=") == 0 || strcmp(operator, "<>") == 0 ||
+			 strcmp(operator, "<") == 0 || strcmp(operator, "<=") == 0 ||
+			 strcmp(operator, ">") == 0 || strcmp(operator, ">=") == 0 ||
+			 strcmp(operator, "~~") == 0 || strcmp(operator, "!~~") == 0);
+		ReleaseSysCache(tuple);
+		if (!supported || (is_array && strcmp(operator, "=") != 0))
+			return false;
+		appendStringInfoChar(out, '(');
+		if (!plan_replay_append_count_expr(out, root, relids, left))
+			return false;
+		appendStringInfo(out, " OPERATOR(pg_catalog.%s) ", operator);
+		if (is_array)
+		{
+			appendStringInfoString(out, "ANY (");
+			if (!plan_replay_append_count_const(out, (const Const *) right))
+				return false;
+			appendStringInfoChar(out, ')');
+		}
+		else if (!plan_replay_append_count_expr(out, root, relids, right))
+			return false;
+		appendStringInfoChar(out, ')');
+		return true;
+	}
+	if (IsA(expr, BoolExpr))
+	{
+		BoolExpr   *boolean = (BoolExpr *) expr;
+		ListCell   *cell;
+
+		appendStringInfoChar(out, '(');
+		if (boolean->boolop == NOT_EXPR)
+			appendStringInfoString(out, "NOT ");
+		foreach(cell, boolean->args)
+		{
+			if (cell != list_head(boolean->args))
+				appendStringInfoString(out, boolean->boolop == AND_EXPR ? " AND " : " OR ");
+			if (!plan_replay_append_count_expr(out, root, relids, lfirst(cell)))
+				return false;
+		}
+		appendStringInfoChar(out, ')');
+		return true;
+	}
+	if (IsA(expr, NullTest))
+	{
+		NullTest   *test = (NullTest *) expr;
+
+		appendStringInfoChar(out, '(');
+		if (test->argisrow ||
+			!plan_replay_append_count_expr(out, root, relids, (Node *) test->arg))
+			return false;
+		appendStringInfoString(out, test->nulltesttype == IS_NULL ? " IS NULL)" : " IS NOT NULL)");
+		return true;
+	}
+	return false;
+}
+
+static void
+plan_replay_append_count_metadata(StringInfo line, PlannerInfo *root,
+								  const CardinalityEstimateContext *context)
+{
+	RelOptInfo *rel = context->rel;
+	Relids		available_relids;
+	bool		supported = true;
+	StringInfoData clauses;
+	StringInfoData expression;
+	ListCell   *cell;
+
+	if (context->kind == CARDINALITY_ESTIMATE_BASE)
+	{
+		RangeTblEntry *rte = planner_rt_fetch(rel->relid, root);
+
+		appendStringInfoString(line, ",\"base_tuples\":");
+		plan_replay_append_cardinality_number(line, rel->tuples);
+		appendStringInfoString(line, ",\"base_rows_raw\":");
+		plan_replay_append_cardinality_number(line, context->base_rows_raw);
+		appendStringInfoString(line, ",\"count_relation\":");
+		if (bms_is_empty(rel->lateral_relids) &&
+			rte->rtekind == RTE_RELATION &&
+			rte->relkind == RELKIND_RELATION && rte->tablesample == NULL &&
+			rte->securityQuals == NIL && !rte->lateral &&
+			get_rel_persistence(rte->relid) != RELPERSISTENCE_TEMP)
+		{
+			char	   *schema = get_namespace_name(get_rel_namespace(rte->relid));
+			char	   *table = get_rel_name(rte->relid);
+
+			appendStringInfoString(line, "{\"schema\":");
+			escape_json(line, schema);
+			appendStringInfoString(line, ",\"table\":");
+			escape_json(line, table);
+			appendStringInfo(line, ",\"inherit\":%s}", rte->inh ? "true" : "false");
+			pfree(schema);
+			pfree(table);
+		}
+		else
+			appendStringInfoString(line, "null");
+	}
+
+	/* Clause fragments are independent of whether the FROM tree can be rebuilt. */
+	appendStringInfoString(line, ",\"count_clauses\":");
+	if (context->restrictlist == NIL)
+	{
+		appendStringInfoString(line, "[]");
+		return;
+	}
+	available_relids = bms_union(rel->relids, context->required_outer);
+	initStringInfo(&clauses);
+	initStringInfo(&expression);
+	appendStringInfoChar(&clauses, '[');
+	foreach(cell, context->restrictlist)
+	{
+		RestrictInfo *rinfo = lfirst_node(RestrictInfo, cell);
+
+		resetStringInfo(&expression);
+		if (!plan_replay_append_count_expr(&expression, root, available_relids,
+										   (Node *) rinfo->clause))
+		{
+			supported = false;
+			break;
+		}
+		if (cell != list_head(context->restrictlist))
+			appendStringInfoChar(&clauses, ',');
+		escape_json(&clauses, expression.data);
+	}
+	appendStringInfoChar(&clauses, ']');
+	appendStringInfoString(line, supported ? clauses.data : "null");
+	bms_free(available_relids);
+	pfree(clauses.data);
+	pfree(expression.data);
+}
+
+static void
+plan_replay_capture_cardinality(PlannerInfo *root,
+								const CardinalityEstimateContext *context,
+								PlanReplayCardinalityId id,
+								const PlanReplayCardinalityId join_input_ids[2],
+								Cardinality native_rows, Cardinality effective_rows,
+								bool replay_applied)
+{
+	static const char *const kind_names[] = {
+		[CARDINALITY_ESTIMATE_BASE] = "base",
+		[CARDINALITY_ESTIMATE_PARAMETERIZED_BASE] = "parameterized_base",
+		[CARDINALITY_ESTIMATE_JOIN] = "join",
+		[CARDINALITY_ESTIMATE_PARAMETERIZED_JOIN] = "parameterized_join",
+		[CARDINALITY_ESTIMATE_INDEX_MATCH] = "index_match",
+	};
+	StringInfoData line;
+	char id_text[33];
+
+	plan_replay_format_cardinality_id(id, id_text);
+	initStringInfo(&line);
+	appendStringInfo(&line,
+					 "{\"cardinality_id\":\"%s\",\"kind\":\"%s\",\"native_rows\":",
+					 id_text, kind_names[context->kind]);
+	plan_replay_append_cardinality_number(&line, native_rows);
+	appendStringInfoString(&line, ",\"effective_rows\":");
+	plan_replay_append_cardinality_number(&line, effective_rows);
+	appendStringInfoString(&line, ",\"estimated_rows\":");
+	if (context->kind == CARDINALITY_ESTIMATE_INDEX_MATCH)
+		appendStringInfoString(&line, "null");
+	else
+	{
+		Cardinality estimated_rows =
+			clamp_replayed_row_est(effective_rows, context->preserve_fractional_rows);
+
+		/* Match the relation-level cap applied by the parameterized callers. */
+		if (context->kind == CARDINALITY_ESTIMATE_PARAMETERIZED_BASE ||
+			context->kind == CARDINALITY_ESTIMATE_PARAMETERIZED_JOIN)
+			estimated_rows = Min(estimated_rows, context->rel->rows);
+		plan_replay_append_cardinality_number(&line, estimated_rows);
+	}
+	if (replay_applied)
+		appendStringInfoString(&line, ",\"cardinality_replay_applied\":true");
+	if (context->kind == CARDINALITY_ESTIMATE_JOIN ||
+		context->kind == CARDINALITY_ESTIMATE_PARAMETERIZED_JOIN)
+	{
+		char		outer_id[33];
+		char		inner_id[33];
+
+		plan_replay_format_cardinality_id(join_input_ids[0], outer_id);
+		plan_replay_format_cardinality_id(join_input_ids[1], inner_id);
+		appendStringInfo(&line, ",\"outer_cardinality_id\":\"%s\",\"inner_cardinality_id\":\"%s\"",
+						 outer_id, inner_id);
+		appendStringInfo(&line, ",\"join_type\":\"%s\"",
+						 plan_replay_join_type_name(context->sjinfo->jointype));
+		appendStringInfoString(&line, ",\"outer_aliases\":");
+		plan_replay_append_aliases(&line, root, context->outer_rel->relids);
+		appendStringInfoString(&line, ",\"inner_aliases\":");
+		plan_replay_append_aliases(&line, root, context->inner_rel->relids);
+	}
+	else
+	{
+		appendStringInfoString(&line, ",\"aliases\":");
+		plan_replay_append_aliases(&line, root, context->rel->relids);
+	}
+	appendStringInfoString(&line, ",\"restrict_clauses\":[");
+	if (context->restrictlist != NIL)
+	{
+		StringInfoData expression;
+		ListCell   *cell;
+
+		initStringInfo(&expression);
+		foreach(cell, context->restrictlist)
+		{
+			RestrictInfo *rinfo = lfirst_node(RestrictInfo, cell);
+
+			if (cell != list_head(context->restrictlist))
+				appendStringInfoChar(&line, ',');
+			resetStringInfo(&expression);
+			plan_replay_append_expression_text(&expression, root, (Node *) rinfo->clause);
+			escape_json(&line, expression.data);
+		}
+		pfree(expression.data);
+	}
+	appendStringInfoChar(&line, ']');
+	plan_replay_append_count_metadata(&line, root, context);
+	appendStringInfoString(&line, "}\n");
+	if (fwrite(line.data, 1, line.len, plan_replay_cardinality_capture_stream) != (size_t) line.len)
+		ereport(ERROR,
+				(errcode_for_file_access(),
+				 errmsg("could not write pg_plan_replay cardinality capture file: %m")));
+	pfree(line.data);
+}
+
 static Cardinality
 plan_replay_cardinality_estimate(PlannerInfo *root,
 							 CardinalityEstimateContext *context)
 {
 	Cardinality rows = context->native_rows;
+	Cardinality native_rows;
 	PlanReplayCardinalityId id;
+	PlanReplayCardinalityId join_input_ids[2];
+	uint64 replay_applied_before;
 
 	/* 先尊重 hook 链前面的估算结果，再把它视作本扩展看到的 native_rows。 */
 	if (previous_cardinality_estimate_hook != NULL)
@@ -1475,10 +2094,16 @@ plan_replay_cardinality_estimate(PlannerInfo *root,
 
 	plan_replay_planner_root = root;
 	/* ID 在注入 rows 之前计算，且其描述符不包含任何行数。 */
-	id = plan_replay_compute_cardinality_id(root, context);
+	id = plan_replay_compute_cardinality_id(root, context,
+										   plan_replay_cardinality_capture_stream != NULL &&
+											   (context->kind == CARDINALITY_ESTIMATE_JOIN ||
+												context->kind == CARDINALITY_ESTIMATE_PARAMETERIZED_JOIN) ?
+										   join_input_ids : NULL);
 	context->cardinality_id_valid = true;
 	context->cardinality_id_hi = id.hi;
 	context->cardinality_id_lo = id.lo;
+	native_rows = rows;
+	replay_applied_before = plan_replay_cardinality_replay_applied_count;
 	/* A reusable parameterized base template has no concrete input population.
 	 * Replay it only after binding to a Nested Loop's actual outer subtree. */
 	if (plan_replay_cardinality_table != NULL &&
@@ -1493,6 +2118,9 @@ plan_replay_cardinality_estimate(PlannerInfo *root,
 	context->sequence_valid = true;
 	context->sequence = plan_replay_cardinality_sequence;
 	plan_replay_cardinality_sequence++;
+	if (plan_replay_cardinality_capture_stream != NULL)
+		plan_replay_capture_cardinality(root, context, id, join_input_ids, native_rows, rows,
+										plan_replay_cardinality_replay_applied_count != replay_applied_before);
 	return rows;
 }
 
@@ -1759,11 +2387,14 @@ plan_replay_begin_statement(void)
 	bool replay_paths = plan_replay_mode_replays(path_mode);
 	bool predict_paths = plan_replay_mode_predicts(path_mode);
 	bool prune_paths = plan_replay_mode_prunes(path_mode);
+	/* A Path capture (including the legacy mode) does not opt in to row capture. */
+	bool capture_cardinality =
+		plan_replay_mode_captures(plan_replay_cardinality_mode);
 	bool replay_cardinality = plan_replay_mode_replays(cardinality_mode);
 
 	plan_replay_statement_active = false;
 	if (!capture_paths && !replay_paths && !predict_paths && !prune_paths &&
-		!replay_cardinality && !plan_replay_force_path_processing)
+		!capture_cardinality && !replay_cardinality && !plan_replay_force_path_processing)
 		return;
 	plan_replay_statement_active = true;
 
@@ -1777,6 +2408,9 @@ plan_replay_begin_statement(void)
 	if (prune_paths)
 		plan_replay_require_absolute_file(plan_replay_path_prune_file,
 									  "Path prune");
+	if (capture_cardinality)
+		plan_replay_require_absolute_file(plan_replay_cardinality_capture_file,
+										  "cardinality capture");
 	if (replay_cardinality)
 		plan_replay_require_absolute_file(plan_replay_cardinality_replay_file,
 									  "cardinality replay");
@@ -1811,6 +2445,25 @@ plan_replay_begin_statement(void)
 									   "Path prune",
 									   plan_replay_cardinality_replay_file,
 									   "cardinality replay");
+	if (capture_cardinality)
+	{
+		if (capture_paths)
+			plan_replay_require_distinct_files(plan_replay_cardinality_capture_file,
+											   "cardinality capture",
+											   plan_replay_path_capture_file, "Path capture");
+		if (replay_paths)
+			plan_replay_require_distinct_files(plan_replay_cardinality_capture_file,
+											   "cardinality capture",
+											   plan_replay_path_replay_file, "Path replay");
+		if (prune_paths)
+			plan_replay_require_distinct_files(plan_replay_cardinality_capture_file,
+											   "cardinality capture",
+											   plan_replay_path_prune_file, "Path prune");
+		if (replay_cardinality)
+			plan_replay_require_distinct_files(plan_replay_cardinality_capture_file,
+											   "cardinality capture",
+											   plan_replay_cardinality_replay_file, "cardinality replay");
+	}
 
 	plan_replay_path_sequence = 0;
 	plan_replay_path_capture_records = 0;
@@ -1893,6 +2546,20 @@ plan_replay_begin_statement(void)
 				"\"parallel_leader_participation\":%s}\n",
 				parallel_leader_participation ? "true" : "false");
 	}
+	if (capture_cardinality)
+	{
+		plan_replay_cardinality_capture_stream =
+			AllocateFile(plan_replay_cardinality_capture_file, "a");
+		if (plan_replay_cardinality_capture_stream == NULL)
+			ereport(ERROR,
+					(errcode_for_file_access(),
+					 errmsg("could not open pg_plan_replay cardinality capture file \"%s\": %m",
+							plan_replay_cardinality_capture_file)));
+		fprintf(plan_replay_cardinality_capture_stream,
+				"{\"record\":\"header\",\"format_version\":%d,\"replay_enabled\":%s}\n",
+				PLAN_REPLAY_CARDINALITY_CAPTURE_VERSION,
+				replay_cardinality ? "true" : "false");
+	}
 }
 
 static void
@@ -1901,11 +2568,13 @@ plan_replay_abort_statement(void)
 	FILE *path_capture = plan_replay_path_capture_stream;
 	FILE *path_replay = plan_replay_path_replay_stream;
 	FILE *path_prune = plan_replay_path_prune_stream;
+	FILE *cardinality_capture = plan_replay_cardinality_capture_stream;
 	FILE *cardinality_replay = plan_replay_cardinality_replay_stream;
 
 	plan_replay_path_capture_stream = NULL;
 	plan_replay_path_replay_stream = NULL;
 	plan_replay_path_prune_stream = NULL;
+	plan_replay_cardinality_capture_stream = NULL;
 	plan_replay_cardinality_replay_stream = NULL;
 
 	plan_replay_destroy_path_tables();
@@ -1917,6 +2586,8 @@ plan_replay_abort_statement(void)
 		FreeFile(path_replay);
 	if (path_prune != NULL)
 		FreeFile(path_prune);
+	if (cardinality_capture != NULL)
+		FreeFile(cardinality_capture);
 	if (cardinality_replay != NULL)
 		FreeFile(cardinality_replay);
 }
@@ -2021,6 +2692,12 @@ plan_replay_finish_statement(void)
 					plan_replay_path_prune_entry_count, "entry");
 	plan_replay_finish_file(&plan_replay_cardinality_replay_stream, true,
 						"cardinality", plan_replay_cardinality_sequence, "estimate");
+	if (plan_replay_cardinality_capture_stream != NULL)
+		fprintf(plan_replay_cardinality_capture_stream,
+				"{\"record\":\"end\",\"records\":" UINT64_FORMAT "}\n",
+				plan_replay_cardinality_sequence);
+	plan_replay_finish_file(&plan_replay_cardinality_capture_stream, false,
+								"cardinality", plan_replay_cardinality_sequence, "estimate");
 	plan_replay_planner_root = NULL;
 	plan_replay_destroy_path_tables();
 	plan_replay_statement_active = false;
@@ -2202,7 +2879,7 @@ _PG_init(void)
 						 0,
 						 NULL, NULL, NULL);
 	DefineCustomEnumVariable("plan_replay.cardinality_mode",
-						 "Cardinality channel mode; inherit uses plan_replay.mode.",
+						 "Cardinality channel mode; capture is explicit.",
 						 NULL,
 						 &plan_replay_cardinality_mode,
 						 PLAN_REPLAY_CHANNEL_INHERIT,
@@ -2250,6 +2927,14 @@ _PG_init(void)
 						   PGC_SUSET,
 						   0,
 						   NULL, NULL, NULL);
+	DefineCustomStringVariable("plan_replay.cardinality_capture_file",
+							   "Absolute cardinality JSONL output path.",
+							   NULL,
+							   &plan_replay_cardinality_capture_file,
+							   "",
+							   PGC_SUSET,
+							   0,
+							   NULL, NULL, NULL);
 	DefineCustomStringVariable("plan_replay.cardinality_replay_file",
 						   "Absolute sparse stable-ID cardinality input path for one statement.",
 						   NULL,
